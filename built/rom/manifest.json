@@ -1,0 +1,9 @@
+{
+  "name": "rom.z64",
+  "size": 16777216,
+  "sha1": "4ba671a132125bcaa6552542b7fc2c7f6dc56a0e",
+  "parts": [
+    "part00.bin",
+    "part01.bin"
+  ]
+}
