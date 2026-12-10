@@ -1,0 +1,48 @@
+[
+ {
+  "name": "boot",
+  "rom": 4096,
+  "vram": 2147484672,
+  "size": 50880,
+  "text_end": 43008
+ },
+ {
+  "name": "main",
+  "rom": 54992,
+  "vram": 2147556464,
+  "size": 1229856,
+  "text_end": 784544
+ },
+ {
+  "name": "ovlA1",
+  "rom": 16777216,
+  "vram": 2148786320,
+  "size": 320000,
+  "packed_rom": 1284848,
+  "text_end": 210112
+ },
+ {
+  "name": "ovlA2",
+  "rom": 17097216,
+  "vram": 2148786320,
+  "size": 268576,
+  "packed_rom": 1406080,
+  "text_end": 242800
+ },
+ {
+  "name": "ovlB1",
+  "rom": 17365792,
+  "vram": 2149106320,
+  "size": 127840,
+  "packed_rom": 1534096,
+  "text_end": 100864
+ },
+ {
+  "name": "ovlB2",
+  "rom": 17493632,
+  "vram": 2149106320,
+  "size": 86192,
+  "packed_rom": 1588304,
+  "text_end": 73168
+ }
+]

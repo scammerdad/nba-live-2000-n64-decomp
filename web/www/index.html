@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>NBA Live 2000</title>
+<style>
+  /* Material Design 3, dark scheme (seed: basketball orange). */
+  :root {
+    --md-primary: #ffb68e; --md-on-primary: #532200; --md-primary-container: #763300; --md-on-primary-container: #ffdbca;
+    --md-secondary-container: #5b4134; --md-on-secondary-container: #ffdbca;
+    --md-surface: #1a120d; --md-surface-container-low: #231a15; --md-surface-container: #271e19; --md-surface-container-high: #322823;
+    --md-on-surface: #f0dfd7; --md-on-surface-variant: #d8c2b8; --md-outline: #a08d84; --md-outline-variant: #53443c;
+    --md-error: #ffb4ab;
+    --shape-full: 999px; --shape-lg: 16px; --shape-md: 12px; --shape-sm: 8px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--md-surface); color: var(--md-on-surface);
+    font: 400 14px/20px Roboto, "Google Sans", system-ui, sans-serif; letter-spacing: .25px; }
+  header { display: flex; align-items: center; gap: 4px; height: 64px; padding: 0 8px 0 16px; }
+  header h1 { flex: 1; margin: 0; font: 400 22px/28px "Google Sans", Roboto, system-ui, sans-serif; }
+  main { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 8px 16px 24px; }
+  .card { background: var(--md-surface-container-low); border-radius: var(--shape-lg); padding: 24px; width: min(100%, 480px); text-align: center; }
+  .card h2 { margin: 0 0 8px; font: 400 24px/32px "Google Sans", Roboto, system-ui, sans-serif; }
+  .card p { color: var(--md-on-surface-variant); margin: 0 0 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 8px 0; }
+  .col { display: flex; flex-direction: column; gap: 8px; text-align: left; margin: 8px 0; }
+
+  /* Buttons */
+  button, .btn { font: 500 14px/20px Roboto, system-ui, sans-serif; letter-spacing: .1px; height: 40px; padding: 0 24px; border-radius: var(--shape-full);
+    border: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; position: relative; overflow: hidden; }
+  button::after, .btn::after { content: ""; position: absolute; inset: 0; background: currentColor; opacity: 0; transition: opacity .15s; }
+  button:hover::after, .btn:hover::after { opacity: .08; }
+  button:active::after, .btn:active::after { opacity: .12; }
+  button:disabled { opacity: .38; cursor: default; }
+  .filled { background: var(--md-primary); color: var(--md-on-primary); }
+  .tonal { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+  .outlined { background: transparent; color: var(--md-primary); border: 1px solid var(--md-outline); }
+  .text { background: transparent; color: var(--md-primary); padding: 0 12px; }
+  .icon { width: 40px; padding: 0; background: transparent; color: var(--md-on-surface-variant); }
+  .icon svg { width: 24px; height: 24px; fill: currentColor; }
+
+  /* Text fields (outlined) */
+  input[type=text], textarea, select { width: 100%; background: transparent; color: var(--md-on-surface); border: 1px solid var(--md-outline);
+    border-radius: 4px; padding: 14px 16px; font: 400 16px/24px Roboto, system-ui, sans-serif; outline: none; }
+  textarea { height: 76px; resize: none; font: 400 12px/16px ui-monospace, monospace; word-break: break-all; padding: 10px 12px; }
+  input[type=text]:focus, textarea:focus, select:focus { border: 2px solid var(--md-primary); padding: 13px 15px; }
+  textarea:focus { padding: 9px 11px; }
+  select { padding: 8px 12px; width: auto; }
+  label.field { color: var(--md-on-surface-variant); font: 500 12px/16px Roboto, system-ui, sans-serif; }
+
+  .list { list-style: none; margin: 8px 0; padding: 0; text-align: left; }
+  .list li { display: flex; align-items: center; gap: 12px; padding: 8px 4px; }
+  .avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font: 500 13px Roboto, sans-serif; color: #1a120d; flex: none; }
+  .p1 { background: #ff8a80; } .p2 { background: #82b1ff; } .p3 { background: #ffe57f; } .p4 { background: #b9f6ca; }
+  .list small { color: var(--md-on-surface-variant); margin-left: auto; }
+  .msg { color: var(--md-error); min-height: 20px; margin: 8px 0 0; }
+  .hint { color: var(--md-on-surface-variant); font-size: 12px; }
+
+  #stage { position: relative; display: none; }
+  #screen { display: block; background: #000; width: min(100vw - 32px, (100vh - 140px) * 4 / 3); aspect-ratio: 4 / 3; border-radius: var(--shape-md); }
+  /* Fullscreen: centered, scaled up to fill the screen while keeping the 4:3 picture. */
+  #stage:fullscreen { display: flex !important; align-items: center; justify-content: center; width: 100vw; height: 100vh; background: #000; }
+  #stage:fullscreen #screen { width: min(100vw, 100vh * 4 / 3); height: auto; max-height: 100vh; border-radius: 0; }
+  #stage:fullscreen #roster { left: calc((100vw - min(100vw, 100vh * 4 / 3)) / 2 + 8px); right: calc((100vw - min(100vw, 100vh * 4 / 3)) / 2 + 8px); top: calc((100vh - min(100vh, 100vw * 3 / 4)) / 2 + 8px); }
+  #roster { position: absolute; left: 8px; right: 8px; top: 8px; display: flex; gap: 6px; pointer-events: none; }
+  #roster span { background: rgba(26,18,13,.8); border-radius: var(--shape-sm); padding: 2px 8px; font: 500 12px/16px Roboto, sans-serif; }
+  #roster .ping { margin-left: auto; color: var(--md-on-surface-variant); }
+  #roster .c1 { color: #ff8a80; } #roster .c2 { color: #82b1ff; } #roster .c3 { color: #ffe57f; } #roster .c4 { color: #b9f6ca; }
+  #toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; z-index: 10; }
+  .toast { background: #f0dfd7; color: #382e29; padding: 14px 16px; border-radius: 4px; box-shadow: 0 3px 6px rgba(0,0,0,.4); }
+  #status { color: var(--md-on-surface-variant); min-height: 20px; text-align: center; }
+  #status.error { color: var(--md-error); }
+
+  dialog { background: var(--md-surface-container-high); color: var(--md-on-surface); border: 0; border-radius: 28px; padding: 24px; max-width: 520px; width: calc(100% - 48px); }
+  dialog::backdrop { background: rgba(0,0,0,.5); }
+  dialog h2 { margin: 0 0 16px; font: 400 24px/32px "Google Sans", Roboto, system-ui, sans-serif; }
+  dialog { max-height: calc(100vh - 48px); overflow: auto; max-width: 800px; }
+  /* Keyboard map of the current controls */
+  #kbd-map { margin: 12px 0 4px; display: flex; gap: 10px; align-items: flex-end; overflow-x: auto; }
+  .kb-main, .kb-arrows { display: flex; flex-direction: column; gap: 3px; }
+  .kb-row { display: flex; gap: 3px; }
+  .kb { --u: 34px; width: calc(var(--u) * var(--w, 1) + 3px * (var(--w, 1) - 1)); height: 40px; flex: none; border-radius: 6px;
+    background: var(--md-surface-container); border: 1px solid var(--md-outline-variant); padding: 2px 4px; display: flex; flex-direction: column;
+    justify-content: space-between; overflow: hidden; }
+  .kb b { font: 500 11px/13px Roboto, system-ui, sans-serif; color: var(--md-on-surface); }
+  .kb i { font: 400 9px/10px Roboto, system-ui, sans-serif; font-style: normal; color: #1a120d; }
+  .kb.on b { color: #1a120d; }
+  .kb.g-move { background: #ff8a80; border-color: #ff8a80; } .kb.g-ball { background: #b9f6ca; border-color: #b9f6ca; }
+  .kb.g-moves { background: #b39ddb; border-color: #b39ddb; } .kb.g-turbo { background: #ffd54f; border-color: #ffd54f; }
+  .kb.g-direct { background: #82b1ff; border-color: #82b1ff; } .kb.g-menu { background: #d7b88a; border-color: #d7b88a; }
+  .kb-arrows .kb-row { justify-content: center; }
+  dialog table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+  dialog th { text-align: left; font: 500 12px/16px Roboto, sans-serif; color: var(--md-on-surface-variant); padding: 4px 8px 4px 0; }
+  dialog td { padding: 2px 8px 2px 0; }
+  .bind { height: 32px; min-width: 88px; padding: 0 12px; border-radius: var(--shape-sm); background: var(--md-surface-container); color: var(--md-on-surface); border: 1px solid var(--md-outline-variant); }
+  .bind.listening { border: 2px solid var(--md-primary); color: var(--md-primary); }
+  .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--md-outline-variant); }
+  .switch { position: relative; width: 52px; height: 32px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; border-radius: 16px; background: var(--md-surface-container-high); border: 2px solid var(--md-outline); cursor: pointer; transition: .15s; }
+  .switch span::before { content: ""; position: absolute; width: 16px; height: 16px; left: 6px; top: 6px; border-radius: 50%; background: var(--md-outline); transition: .15s; }
+  .switch input:checked + span { background: var(--md-primary); border-color: var(--md-primary); }
+  .switch input:checked + span::before { width: 24px; height: 24px; left: 22px; top: 2px; background: var(--md-on-primary); }
+  body.wide #screen { width: min(100vw - 32px, (100vh - 140px) * 16 / 9); aspect-ratio: 16 / 9; }
+  body.wide #stage:fullscreen #screen { width: min(100vw, 100vh * 16 / 9); }
+  kbd { background: var(--md-surface-container); border: 1px solid var(--md-outline-variant); border-radius: 6px; padding: 1px 6px; font: 500 12px ui-monospace, monospace; color: var(--md-on-surface); }
+  .hide { display: none !important; }
+  .code { font: 500 36px/44px ui-monospace, "Roboto Mono", monospace; letter-spacing: 8px; color: var(--md-primary); margin: 4px 0; }
+  details { text-align: left; margin: 12px 0; }
+  details summary { color: var(--md-primary); cursor: pointer; font-weight: 500; text-align: center; }
+  #chat { padding: 12px 16px; }
+  #chat-log { max-height: 160px; overflow-y: auto; text-align: left; margin-bottom: 8px; display: flex; flex-direction: column; gap: 2px; }
+  #chat-log .m b { font-weight: 500; }
+  #chat-log .sys { color: var(--md-on-surface-variant); font-style: italic; }
+  #chat-in { padding: 8px 12px; }
+  #chat-in:focus { padding: 7px 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NBA Live 2000</h1>
+  <a class="btn icon" id="manual" title="N64 instruction manual" target="_blank" rel="noopener"
+     href="https://archive.org/download/Nintendo64Manuals_201812/NBA%20Live%202000%20(USA)%20(En,Fr,De,Es).pdf">
+    <svg viewBox="0 0 24 24"><path d="M21 5c-1.1-.35-2.3-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5z"/></svg>
+  </a>
+  <button class="icon" id="controls-btn" title="Controls & settings">
+    <svg viewBox="0 0 24 24"><path d="M21 6H3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-10 7H8v3H6v-3H3v-2h3V8h2v3h3v2zm4.5 2c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm4-3c-.83 0-1.5-.67-1.5-1.5S18.67 9 19.5 9s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z"/></svg>
+  </button>
+  <button class="icon hide" id="fullscreen" title="Fullscreen">
+    <svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+  </button>
+</header>
+
+<main>
+  <section class="card" id="picker">
+    <h2>Play</h2>
+    <p>Choose your NBA Live 2000 (USA) N64 ROM. It stays on this device.</p>
+    <div class="row">
+      <button class="filled hide" id="play">Play</button>
+      <label class="btn tonal" for="romfile">Choose ROM</label>
+      <button class="outlined" id="online-btn">Online play</button>
+    </div>
+    <div class="row"><button class="text" id="settings-btn">Controls &amp; settings</button></div>
+    <div class="row"><button class="text hide" id="forget">Forget ROM</button></div>
+    <input id="romfile" type="file" accept=".z64,.n64,.v64,.bin" hidden>
+  </section>
+
+  <section class="card hide" id="online">
+    <h2>Online play</h2>
+    <div id="online-needrom" class="hide">
+      <p>Every player runs the game in their own browser, so each needs the ROM.</p>
+      <div class="row"><label class="btn filled" for="online-rom">Choose ROM</label></div>
+      <input id="online-rom" type="file" accept=".z64,.n64,.v64,.bin" hidden>
+    </div>
+
+    <div id="online-main" class="hide">
+      <div class="col"><label class="field" for="net-name">Your name</label><input type="text" id="net-name" maxlength="20" placeholder="Player"></div>
+      <div class="row"><button class="filled" id="host-btn">Host a game</button><button class="tonal" id="join-btn">Join a game</button></div>
+    </div>
+
+    <div id="host-room" class="hide">
+      <p class="hint" style="margin:0">Room code</p>
+      <div class="code" id="room-code">······</div>
+      <div class="row"><button class="text" id="room-copy">Copy invite link</button></div>
+      <ul class="list" id="host-players"></ul>
+      <details id="manual-host">
+        <summary>Can't connect? Use manual codes</summary>
+        <div class="row"><button class="tonal" id="invite-btn">Make an invite code</button></div>
+        <div id="invite-box" class="col hide">
+          <label class="field" for="invite-code">1. Send this invite code to the player</label>
+          <textarea id="invite-code" readonly></textarea>
+          <div class="row"><button class="text" id="invite-copy">Copy</button></div>
+          <label class="field" for="reply-in">2. Paste their reply code</label>
+          <textarea id="reply-in" placeholder="Reply code"></textarea>
+          <div class="row"><button class="filled" id="reply-connect">Connect</button></div>
+        </div>
+      </details>
+      <div class="row">
+        <label class="field" for="room-delay">Input delay</label>
+        <select id="room-delay"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option></select>
+      </div>
+      <div class="row"><button class="filled" id="start-btn">Start game</button></div>
+    </div>
+
+    <div id="join-room" class="hide">
+      <div class="row">
+        <input type="text" id="room-in" maxlength="7" placeholder="Room code" autocomplete="off" style="width:160px;text-transform:uppercase;text-align:center;letter-spacing:4px">
+        <button class="filled" id="room-join">Join</button>
+      </div>
+      <details id="manual-join">
+        <summary>Use a manual code instead</summary>
+        <div class="col">
+          <label class="field" for="invite-in">1. Paste the host's invite code</label>
+          <textarea id="invite-in" placeholder="Invite code"></textarea>
+          <div class="row"><button class="tonal" id="make-reply">Create reply code</button></div>
+        </div>
+        <div id="reply-box" class="col hide">
+          <label class="field" for="reply-code">2. Send this reply code to the host</label>
+          <textarea id="reply-code" readonly></textarea>
+          <div class="row"><button class="text" id="reply-copy">Copy</button></div>
+        </div>
+      </details>
+      <ul class="list" id="join-players"></ul>
+    </div>
+
+    <p class="msg" id="online-msg"></p>
+    <div class="row"><button class="text" id="online-back">Back</button></div>
+  </section>
+
+  <div id="stage">
+    <canvas id="screen"></canvas>
+    <div id="roster" class="hide"></div>
+  </div>
+  <section class="card hide" id="chat">
+    <div id="chat-log"></div>
+    <form id="chat-form" class="row" style="flex-wrap:nowrap;margin:0">
+      <input type="text" id="chat-in" maxlength="200" placeholder="Message" autocomplete="off">
+      <button class="tonal" type="submit">Send</button>
+    </form>
+  </section>
+  <div id="status"></div>
+</main>
+<div id="toasts"></div>
+
+<dialog id="controls">
+  <h2>Settings</h2>
+  <div class="setting"><span>Widescreen (16:9)<br><small class="hint">Shows more of the court at the sides. Menus stay 4:3.</small></span>
+    <label class="switch"><input type="checkbox" id="opt-wide"><span></span></label></div>
+  <div class="setting"><span>Extra ad boards<br><small class="hint">Adds the images in boards/ to the scorer's-table board rotation.</small></span>
+    <label class="switch"><input type="checkbox" id="opt-boards"><span></span></label></div>
+  <div class="setting"><span>Turbo<br><small class="hint">Toggle: press once to keep sprinting.</small></span>
+    <select id="opt-turbo"><option value="hold">Hold</option><option value="toggle">Toggle</option></select></div>
+  <div class="setting"><span>Slower menu scrolling<br><small class="hint">A quick key tap moves one menu item. Holding a key moves continuously after a short pause.</small></span>
+    <label class="switch"><input type="checkbox" id="opt-slow"><span></span></label></div>
+  <div class="setting"><span>Controls</span>
+    <select id="opt-preset"></select></div>
+  <div id="kbd-map" aria-label="Keyboard layout"></div>
+  <table id="bindings">
+    <thead><tr><th>Action</th><th>Keyboard</th><th>Gamepad</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p class="hint" id="bind-hint">Click a key or button to change it. Left stick always moves; right stick works as the N64 C buttons.</p>
+  <div class="row" style="justify-content:flex-end"><button class="text" id="controls-close">Done</button></div>
+</dialog>
+
+<script>
+  // Static hosts can't send COOP/COEP headers: install a service worker that adds them, then reload once.
+  if (!window.crossOriginIsolated && 'serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('coi-sw.js').then((reg) => {
+      if (!sessionStorage.getItem('coi-reloaded')) {
+        sessionStorage.setItem('coi-reloaded', '1');
+        const reload = () => location.reload();
+        if (reg.active && !navigator.serviceWorker.controller) reload();
+        else navigator.serviceWorker.addEventListener('controllerchange', reload);
+      }
+    });
+  }
+</script>
+<script src="peerjs.min.js"></script>
+<script src="nba.js"></script>
+<script type="module" src="main.js"></script>
+</body>
+</html>

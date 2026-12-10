@@ -1,0 +1,138 @@
+# vram  name   -- libultra functions identified in NBA Live 2000 (USA)
+# Method: hardware-register use, cop0 use, call graph, and reading the code.
+# Thread / message core
+80001920 osCreateMesgQueue
+80001950 osCreateThread
+80001A20 osDestroyThread
+80001B00 __osException
+8000217C __osEnqueueAndYield
+80002284 __osEnqueueThread
+800022CC __osPopThread
+800022DC __osDispatchThread
+80002470 osGetThreadId
+80002490 osGetThreadPri
+80002790 __osDisableInt
+80002800 __osRestoreInt
+80002D40 osRecvMesg
+80002E70 osSendMesg
+80002FA0 osSetEventMesg
+80003110 osSetThreadPri
+80003280 osStartThread
+800033A0 osStopThread
+80003460 __osDequeueThread
+800035D0 osYieldThread
+80006490 osJamMesg
+# Init, cache, TLB, cop0
+800024B0 osInitialize
+80002820 osInvalDCache
+800028D0 osInvalICache
+80003550 osWritebackDCache
+80002950 osUnmapTLBAll
+800034A0 osMapTLBRdb
+800034F0 osVirtualToPhysical
+80006710 __osProbeTLB
+80003050 __osSetFpcCsr
+80003060 osSetIntMask
+80003100 __osSetSR
+80006470 __osGetCause
+80006480 __osGetSR
+800069A0 osWritebackDCacheAll
+800067D0 __osResetGlobalIntMask
+80006820 __osSetGlobalIntMask
+# PI (cartridge DMA)
+80002A10 osPiStartDma
+80002AC0 osPiGetCmdQueue
+80002AE0 osCreatePiManager
+80005BE0 __osDevMgrMain
+800065D0 __osPiCreateAccessQueue
+80006624 __osPiGetAccess
+80006690 __osPiRelAccess
+800066C0 osPiReadIo
+80007400 __osPiRawReadIo
+# Audio interface
+800C5DA0 osAiGetStatus
+800C5DB0 osAiSetFrequency
+800C5ED0 osAiSetNextBuffer
+800CFD60 __osAiDeviceBusy
+# Controllers / SI
+80006860 __osSiDeviceBusy
+800C9990 osContStartQuery
+800C9A10 osContGetQuery
+800C9A30 osContStartReadData
+800C9AB8 osContGetReadData
+800C9B54 __osPackReadData
+800C9C10 osContInit
+800C9DAC __osContGetInitData
+800C9E60 __osPackRequestData
+800CBE20 __osSiRawStartDma
+800CBED0 __osSiCreateAccessQueue
+800CBF24 __osSiGetAccess
+800CBF90 __osSiRelAccess
+# RSP / RDP
+800CBAB0 osDpSetNextBuffer
+800CBB70 osSpTaskLoad
+800CBD7C osSpTaskStartGo
+800CBDB0 osSpTaskYield
+800CBDD0 osSpTaskYielded
+800D0260 __osDpDeviceBusy
+800D0290 __osSpDeviceBusy
+800D02B0 __osSpGetStatus
+800D02C0 __osSpSetStatus
+800D02D0 __osSpSetPc
+800D0300 __osSpRawStartDma
+# Timers
+800CBB50 osGetCount
+800CBFC0 osGetTime
+800CC050 osSetTimer
+800CC0F0 osStopTimer
+800CC1B0 __osTimerServicesInit
+800CC204 __osTimerInterrupt
+800CC340 __osSetTimerIntr
+800CC3A0 __osInsertTimer
+800D0280 __osSetCompare
+# Video interface
+800CC4B0 osViGetCurrentFramebuffer
+800CC4F0 osViGetNextFramebuffer
+800CC530 osCreateViManager
+800CC6D0 viMgrMain
+800CC870 osViSetEvent
+800CC8D0 osViSetMode
+800CC920 osViSetSpecialFeatures
+800CCA90 osViSwapBuffer
+800CCAE0 __osViSwapContext
+800CCDF0 osViBlack
+800D0480 __osViInit
+800D0590 __osViGetCurrentContext
+# Serial bus raw IO
+800031E0 __osSiRawReadIo
+80003230 __osSiRawWriteIo
+# Controller Pak (PFS) - confirmed by call-site argument counts
+800CCE50 osPfsIsPlug
+800CE900 osPfsInitPak
+800CEBD0 osPfsRepairId
+800CD1E0 osPfsChecker
+800CD900 osPfsAllocateFile
+800CDD30 osPfsDeleteFile
+800CDF50 osPfsReadWriteFile
+800CE390 osPfsFileState
+800CE530 osPfsFindFile
+800CE6F0 osPfsFreeBlocks
+800CE800 osPfsNumFiles
+# PFS internals (only called by the functions above)
+800CEC30 __osPfsGetStatus
+800CED20 __osPfsRequestOneChannel
+800CEDB4 __osPfsGetOneChannelData
+800CEE40 __osPfsSelectBank
+800CEF28 __osRepairPackId
+800CF214 __osCheckPackId
+800CF378 __osGetId
+800CF544 __osCheckId
+800CF5FC __osPfsRWInode
+800CF940 __osContRamRead
+800CFB30 __osContRamWrite
+800D0390 __osContAddressCrc
+800D03FC __osContDataCrc
+# Rumble Pak
+800CCF94 osMotorInit
+800D05A0 __osMotorAccess
+# (__osMotorAccess at 800D05A0 has no callers in this game; name is a best guess.)

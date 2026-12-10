@@ -1,0 +1,902 @@
+diff --git a/librecomp/src/ai.cpp b/librecomp/src/ai.cpp
+index 0195f2b..fff863c 100644
+--- a/librecomp/src/ai.cpp
++++ b/librecomp/src/ai.cpp
+@@ -15,7 +15,17 @@ extern "C" void osAiSetFrequency_recomp(uint8_t* rdram, recomp_context* ctx) {
+     ultramodern::set_audio_frequency(freq);
+ }
+ 
++// Size of the most recent buffer; the AI hardware FIFO holds one playing + one queued buffer.
++static uint32_t last_buffer_bytes = 0;
++
++static bool ai_fifo_full() {
++    return last_buffer_bytes != 0 && ultramodern::get_remaining_audio_bytes() > last_buffer_bytes;
++}
++
+ extern "C" void osAiSetNextBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
++    // Like the hardware: refuse a new buffer while two are already pending.
++    if (ai_fifo_full()) { ctx->r2 = (gpr)-1; return; }
++    last_buffer_bytes = (uint32_t)ctx->r5;
+     ultramodern::queue_audio_buffer(rdram, ctx->r4, ctx->r5);
+     ctx->r2 = 0;
+ }
+@@ -25,5 +35,9 @@ extern "C" void osAiGetLength_recomp(uint8_t* rdram, recomp_context* ctx) {
+ }
+ 
+ extern "C" void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) {
+-    ctx->r2 = 0x00000000; // Pretend the audio DMAs finish instantly
++    // AI_STATUS_FIFO_FULL (bit 31) and AI_STATUS_DMA_BUSY (bit 30), from the amount still buffered.
++    uint32_t status = 0;
++    if (ultramodern::get_remaining_audio_bytes() > 0) status |= 0x40000000;
++    if (ai_fifo_full()) status |= 0x80000000;
++    ctx->r2 = (gpr)(int32_t)status;
+ }
+diff --git a/librecomp/src/pak.cpp b/librecomp/src/pak.cpp
+index 0be1513..7a8d5ad 100644
+--- a/librecomp/src/pak.cpp
++++ b/librecomp/src/pak.cpp
+@@ -1,51 +1,350 @@
++// Controller Pak (libultra PFS) implemented on a 32 KB pak image.
++//
++// The image uses the real Controller Pak layout, so it can be exchanged with
++// other N64 emulators as an .mpk file:
++//   page 0      ID area (ID block at 0x20, copies at 0x60, 0x80, 0xC0)
++//   pages 1-2   inode table (page links) and its backup
++//   pages 3-4   directory: 16 entries x 32 bytes
++//   pages 5-127 file data (123 pages of 256 bytes)
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#include "ultramodern/input.hpp"
+ 
+ #include "recomp.h"
+ #include "helpers.hpp"
+ 
+-extern "C" void osPfsInitPak_recomp(uint8_t * rdram, recomp_context* ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++extern std::filesystem::path config_path;
++
++namespace {
++
++constexpr int PFS_ERR_NOPACK = 1;
++constexpr int PFS_ERR_INVALID = 5;
++constexpr int PFS_DATA_FULL = 7;
++constexpr int PFS_DIR_FULL = 8;
++constexpr int PFS_ERR_EXIST = 9;
++
++constexpr int PAK_SIZE = 32 * 1024;
++constexpr int PAK_PAGE_SIZE = 256;
++constexpr int NUM_PAGES = 128;
++constexpr int FIRST_DATA_PAGE = 5;
++constexpr int DIR_ENTRIES = 16;
++constexpr uint16_t PAGE_EOF = 0x0001;
++constexpr uint16_t PAGE_FREE = 0x0003;
++constexpr int INODE_OFFSET = 1 * PAK_PAGE_SIZE;
++constexpr int INODE_BACKUP_OFFSET = 2 * PAK_PAGE_SIZE;
++constexpr int DIR_OFFSET = 3 * PAK_PAGE_SIZE;
++
++struct Pak {
++    std::array<uint8_t, PAK_SIZE> data{};
++    bool loaded = false;
++};
++
++std::mutex pak_mutex;
++Pak paks[4];
++
++uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
++uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = v & 0xFF; }
++void put32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
++
++std::filesystem::path pak_path(int channel) {
++    return config_path / ("controller_pak_" + std::to_string(channel + 1) + ".mpk");
++}
++
++uint16_t inode(Pak& p, int page) { return be16(&p.data[INODE_OFFSET + page * 2]); }
++void set_inode(Pak& p, int page, uint16_t v) { put16(&p.data[INODE_OFFSET + page * 2], v); }
++uint8_t* dir_entry(Pak& p, int i) { return &p.data[DIR_OFFSET + i * 32]; }
++
++void update_inode_checksum(Pak& p) {
++    uint8_t sum = 0;
++    for (int i = FIRST_DATA_PAGE * 2; i < NUM_PAGES * 2; i++) sum += p.data[INODE_OFFSET + i];
++    p.data[INODE_OFFSET + 1] = sum;
++    memcpy(&p.data[INODE_BACKUP_OFFSET], &p.data[INODE_OFFSET], PAK_PAGE_SIZE);
++}
++
++void format(Pak& p) {
++    p.data.fill(0);
++    // ID block: repaired, random, serial, device id, banks, version, checksums
++    uint8_t id[32] = {0};
++    put32(id + 0, 0xFFFFFFFF);
++    put32(id + 4, 0x4E424132); // "NBA2"
++    id[24] = 0x00; id[25] = 0x01; // device id
++    id[26] = 0x01;                // banks
++    id[27] = 0x00;                // version
++    uint16_t sum = 0;
++    for (int i = 0; i < 28; i += 2) sum += be16(id + i);
++    put16(id + 28, sum);
++    put16(id + 30, (uint16_t)(0xFFF2 - sum));
++    for (int off : { 0x20, 0x60, 0x80, 0xC0 }) memcpy(&p.data[off], id, 32);
++    for (int pg = 0; pg < NUM_PAGES; pg++) set_inode(p, pg, pg < FIRST_DATA_PAGE ? 0 : PAGE_FREE);
++    update_inode_checksum(p);
++}
++
++std::atomic<uint32_t> save_generation{0};
++
++void save(int channel) {
++    Pak& p = paks[channel];
++    if (ultramodern::lockstep::enabled()) return; // online play: a fresh pak in memory only, the same for everyone
++    std::error_code ec;
++    std::filesystem::create_directories(pak_path(channel).parent_path(), ec);
++    std::ofstream f(pak_path(channel), std::ios::binary | std::ios::trunc);
++    f.write((const char*)p.data.data(), PAK_SIZE);
++    save_generation++;
++}
++
++Pak* get_pak(int channel) {
++    if (channel < 0 || channel > 3) return nullptr;
++    ultramodern::input::connected_device_info_t info{};
++    if (!ultramodern::input::get_connected_device_info_hook(channel, info) ||
++        info.connected_pak != ultramodern::input::Pak::ControllerPak) return nullptr;
++    Pak& p = paks[channel];
++    if (!p.loaded) {
++        std::ifstream f;
++        if (!ultramodern::lockstep::enabled()) f.open(pak_path(channel), std::ios::binary);
++        if (f && f.read((char*)p.data.data(), PAK_SIZE) && f.gcount() == PAK_SIZE) {
++            p.loaded = true;
++        } else {
++            format(p);
++            p.loaded = true;
++            save(channel);
++        }
++    }
++    return &p;
+ }
+ 
+-extern "C" void osPfsFreeBlocks_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++int pfs_channel(uint8_t* rdram, gpr pfs) { return MEM_W(0x08, pfs); } // OSPfs.channel
++
++void read_guest(uint8_t* rdram, gpr addr, uint8_t* out, int n) { for (int i = 0; i < n; i++) out[i] = MEM_B(i, addr); }
++void write_guest(uint8_t* rdram, gpr addr, const uint8_t* in, int n) { for (int i = 0; i < n; i++) MEM_B(i, addr) = in[i]; }
++
++int find_file(Pak& p, uint16_t company, uint32_t game, const uint8_t* game_name, const uint8_t* ext_name) {
++    for (int i = 0; i < DIR_ENTRIES; i++) {
++        uint8_t* e = dir_entry(p, i);
++        if (be32(e) == 0 && be16(e + 4) == 0) continue;
++        if (be32(e) == game && be16(e + 4) == company && memcmp(e + 16, game_name, 16) == 0 && memcmp(e + 12, ext_name, 4) == 0)
++            return i;
++    }
++    return -1;
+ }
+ 
+-extern "C" void osPfsAllocateFile_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++bool entry_used(Pak& p, int i) {
++    uint8_t* e = dir_entry(p, i);
++    return be32(e) != 0 || be16(e + 4) != 0;
+ }
+ 
+-extern "C" void osPfsDeleteFile_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++int count_pages(Pak& p, int start) {
++    int n = 0;
++    for (int pg = start; pg >= FIRST_DATA_PAGE && pg < NUM_PAGES && n < NUM_PAGES; pg = inode(p, pg) & 0xFF) {
++        n++;
++        if (inode(p, pg) == PAGE_EOF) break;
++    }
++    return n;
+ }
+ 
+-extern "C" void osPfsFileState_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++} // namespace
++
++extern "C" uint32_t nba_save_generation() { return save_generation.load(); }
++
++// s32 osPfsInitPak(OSMesgQueue* mq, OSPfs* pfs, int channel)
++extern "C" void osPfsInitPak_recomp(uint8_t* rdram, recomp_context* ctx) {
++    gpr pfs = ctx->r4;
++    int channel = (int)ctx->r6;
++    std::lock_guard lock{ pak_mutex };
++    if (!get_pak(channel)) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    MEM_W(0x00, pfs) = 1;                 // status: PFS_INITIALIZED
++    MEM_W(0x04, pfs) = (int32_t)ctx->r5;  // queue
++    MEM_W(0x08, pfs) = channel;
++    MEM_W(0x4C, pfs) = 0;                 // version
++    MEM_W(0x50, pfs) = DIR_ENTRIES;       // dir_size
++    MEM_W(0x54, pfs) = 1;                 // inode_table page
++    MEM_W(0x58, pfs) = 2;                 // minode_table page
++    MEM_W(0x5C, pfs) = 3;                 // dir_table page
++    MEM_W(0x60, pfs) = FIRST_DATA_PAGE;   // inode_start_page
++    MEM_B(0x64, pfs) = 1;                 // banks
++    MEM_B(0x65, pfs) = 0;                 // activebank
++    _return<s32>(ctx, 0);
+ }
+ 
+-extern "C" void osPfsFindFile_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++extern "C" void osPfsRepairId_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    _return<s32>(ctx, get_pak(pfs_channel(rdram, ctx->r4)) ? 0 : PFS_ERR_NOPACK);
+ }
+ 
+-extern "C" void osPfsReadWriteFile_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++extern "C" void osPfsChecker_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    _return<s32>(ctx, get_pak(pfs_channel(rdram, ctx->r4)) ? 0 : PFS_ERR_NOPACK);
+ }
+ 
+-extern "C" void osPfsChecker_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ctx->r2 = 1; // PFS_ERR_NOPACK
++// s32 osPfsIsPlug(OSMesgQueue* mq, u8* bitpattern)
++extern "C" void osPfsIsPlug_recomp(uint8_t* rdram, recomp_context* ctx) {
++    uint8_t bits = 0;
++    for (int c = 0; c < 4; c++) {
++        ultramodern::input::connected_device_info_t info{};
++        if (ultramodern::input::get_connected_device_info_hook(c, info) && info.connected_pak == ultramodern::input::Pak::ControllerPak)
++            bits |= 1 << c;
++    }
++    MEM_B(0, ctx->r5) = bits;
++    _return<s32>(ctx, 0);
+ }
+ 
+-extern "C" void osPfsNumFiles_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    s32* max_files = _arg<1, s32*>(rdram, ctx);
+-    s32* files_used = _arg<2, s32*>(rdram, ctx);
++// s32 osPfsNumFiles(OSPfs* pfs, s32* max_files, s32* files_used)
++extern "C" void osPfsNumFiles_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    Pak* p = get_pak(pfs_channel(rdram, ctx->r4));
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    int used = 0;
++    for (int i = 0; i < DIR_ENTRIES; i++) used += entry_used(*p, i);
++    MEM_W(0, ctx->r5) = DIR_ENTRIES;
++    MEM_W(0, ctx->r6) = used;
++    _return<s32>(ctx, 0);
++}
+ 
+-    *max_files = 0;
+-    *files_used = 0;
++// s32 osPfsFreeBlocks(OSPfs* pfs, s32* bytes_not_used)
++extern "C" void osPfsFreeBlocks_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    Pak* p = get_pak(pfs_channel(rdram, ctx->r4));
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    int free_pages = 0;
++    for (int pg = FIRST_DATA_PAGE; pg < NUM_PAGES; pg++) free_pages += inode(*p, pg) == PAGE_FREE;
++    MEM_W(0, ctx->r5) = free_pages * PAK_PAGE_SIZE;
++    _return<s32>(ctx, 0);
++}
++
++// s32 osPfsFindFile(OSPfs* pfs, u16 company, u32 game, u8* game_name, u8* ext_name, s32* file_no)
++extern "C" void osPfsFindFile_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    Pak* p = get_pak(pfs_channel(rdram, ctx->r4));
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    uint8_t game_name[16], ext_name[4];
++    read_guest(rdram, ctx->r7, game_name, 16);
++    read_guest(rdram, (gpr)(int32_t)MEM_W(0x10, ctx->r29), ext_name, 4);
++    gpr file_no = (gpr)(int32_t)MEM_W(0x14, ctx->r29);
++    int i = find_file(*p, (uint16_t)ctx->r5, (uint32_t)ctx->r6, game_name, ext_name);
++    if (i < 0) { _return<s32>(ctx, PFS_ERR_INVALID); return; }
++    MEM_W(0, file_no) = i;
++    _return<s32>(ctx, 0);
++}
++
++// s32 osPfsAllocateFile(OSPfs* pfs, u16 company, u32 game, u8* game_name, u8* ext_name, int size, s32* file_no)
++extern "C" void osPfsAllocateFile_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    int channel = pfs_channel(rdram, ctx->r4);
++    Pak* p = get_pak(channel);
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    uint16_t company = (uint16_t)ctx->r5;
++    uint32_t game = (uint32_t)ctx->r6;
++    uint8_t game_name[16], ext_name[4];
++    read_guest(rdram, ctx->r7, game_name, 16);
++    read_guest(rdram, (gpr)(int32_t)MEM_W(0x10, ctx->r29), ext_name, 4);
++    int size = MEM_W(0x14, ctx->r29);
++    gpr file_no = (gpr)(int32_t)MEM_W(0x18, ctx->r29);
++    if (company == 0 || game == 0 || size <= 0) { _return<s32>(ctx, PFS_ERR_INVALID); return; }
++    if (find_file(*p, company, game, game_name, ext_name) >= 0) { _return<s32>(ctx, PFS_ERR_EXIST); return; }
++    int slot = -1;
++    for (int i = 0; i < DIR_ENTRIES; i++) if (!entry_used(*p, i)) { slot = i; break; }
++    if (slot < 0) { _return<s32>(ctx, PFS_DIR_FULL); return; }
++    int pages_needed = (size + PAK_PAGE_SIZE - 1) / PAK_PAGE_SIZE;
++    int pages[NUM_PAGES], n = 0;
++    for (int pg = FIRST_DATA_PAGE; pg < NUM_PAGES && n < pages_needed; pg++) if (inode(*p, pg) == PAGE_FREE) pages[n++] = pg;
++    if (n < pages_needed) { _return<s32>(ctx, PFS_DATA_FULL); return; }
++    for (int k = 0; k < n; k++) {
++        set_inode(*p, pages[k], (k + 1 < n) ? (uint16_t)pages[k + 1] : PAGE_EOF);
++        memset(&p->data[pages[k] * PAK_PAGE_SIZE], 0, PAK_PAGE_SIZE);
++    }
++    update_inode_checksum(*p);
++    uint8_t* e = dir_entry(*p, slot);
++    memset(e, 0, 32);
++    put32(e + 0, game);
++    put16(e + 4, company);
++    e[6] = 0; e[7] = (uint8_t)pages[0]; // start page (bank 0)
++    e[8] = 0x02;                        // occupied
++    memcpy(e + 12, ext_name, 4);
++    memcpy(e + 16, game_name, 16);
++    save(channel);
++    MEM_W(0, file_no) = slot;
++    _return<s32>(ctx, 0);
++}
++
++// s32 osPfsDeleteFile(OSPfs* pfs, u16 company, u32 game, u8* game_name, u8* ext_name)
++extern "C" void osPfsDeleteFile_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    int channel = pfs_channel(rdram, ctx->r4);
++    Pak* p = get_pak(channel);
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    uint8_t game_name[16], ext_name[4];
++    read_guest(rdram, ctx->r7, game_name, 16);
++    read_guest(rdram, (gpr)(int32_t)MEM_W(0x10, ctx->r29), ext_name, 4);
++    int i = find_file(*p, (uint16_t)ctx->r5, (uint32_t)ctx->r6, game_name, ext_name);
++    if (i < 0) { _return<s32>(ctx, PFS_ERR_INVALID); return; }
++    uint8_t* e = dir_entry(*p, i);
++    int pg = e[7];
++    for (int guard = 0; pg >= FIRST_DATA_PAGE && pg < NUM_PAGES && guard < NUM_PAGES; guard++) {
++        uint16_t next = inode(*p, pg);
++        set_inode(*p, pg, PAGE_FREE);
++        if (next == PAGE_EOF) break;
++        pg = next & 0xFF;
++    }
++    update_inode_checksum(*p);
++    memset(e, 0, 32);
++    save(channel);
++    _return<s32>(ctx, 0);
++}
+ 
+-    _return<s32>(ctx, 1); // PFS_ERR_NOPACK
++// s32 osPfsReadWriteFile(OSPfs* pfs, s32 file_no, u8 flag, int offset, int size, u8* data)
++extern "C" void osPfsReadWriteFile_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    int channel = pfs_channel(rdram, ctx->r4);
++    Pak* p = get_pak(channel);
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    int file_no = (int)ctx->r5;
++    bool write = ((uint32_t)ctx->r6 & 0xFF) == 1;
++    int offset = (int)ctx->r7;
++    int size = MEM_W(0x10, ctx->r29);
++    gpr buffer = (gpr)(int32_t)MEM_W(0x14, ctx->r29);
++    if (file_no < 0 || file_no >= DIR_ENTRIES || !entry_used(*p, file_no) || offset < 0 || size < 0) {
++        _return<s32>(ctx, PFS_ERR_INVALID); return;
++    }
++    // Collect the file's pages in order.
++    int pages[NUM_PAGES], n = 0;
++    int pg = dir_entry(*p, file_no)[7];
++    while (pg >= FIRST_DATA_PAGE && pg < NUM_PAGES && n < NUM_PAGES) {
++        pages[n++] = pg;
++        uint16_t next = inode(*p, pg);
++        if (next == PAGE_EOF) break;
++        pg = next & 0xFF;
++    }
++    if (offset + size > n * PAK_PAGE_SIZE) { _return<s32>(ctx, PFS_ERR_INVALID); return; }
++    for (int k = 0; k < size; k++) {
++        int pos = offset + k;
++        uint8_t& b = p->data[pages[pos / PAK_PAGE_SIZE] * PAK_PAGE_SIZE + pos % PAK_PAGE_SIZE];
++        if (write) b = MEM_B(k, buffer);
++        else MEM_B(k, buffer) = b;
++    }
++    if (write) save(channel);
++    _return<s32>(ctx, 0);
+ }
+ 
+-extern "C" void osPfsRepairId_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    _return<s32>(ctx, 1); // PFS_ERR_NOPACK
++// s32 osPfsFileState(OSPfs* pfs, s32 file_no, OSPfsState* state)
++// OSPfsState: u32 file_size; u32 game_code; u16 company_code; char ext_name[4]; char game_name[16];
++extern "C" void osPfsFileState_recomp(uint8_t* rdram, recomp_context* ctx) {
++    std::lock_guard lock{ pak_mutex };
++    Pak* p = get_pak(pfs_channel(rdram, ctx->r4));
++    if (!p) { _return<s32>(ctx, PFS_ERR_NOPACK); return; }
++    int file_no = (int)ctx->r5;
++    gpr st = ctx->r6;
++    if (file_no < 0 || file_no >= DIR_ENTRIES || !entry_used(*p, file_no)) { _return<s32>(ctx, PFS_ERR_INVALID); return; }
++    uint8_t* e = dir_entry(*p, file_no);
++    MEM_W(0x0, st) = count_pages(*p, e[7]) * PAK_PAGE_SIZE;
++    MEM_W(0x4, st) = (int32_t)be32(e);
++    MEM_H(0x8, st) = be16(e + 4);
++    write_guest(rdram, st + 0xA, e + 12, 4);
++    write_guest(rdram, st + 0xE, e + 16, 16);
++    _return<s32>(ctx, 0);
+ }
+diff --git a/librecomp/src/ultra_translation.cpp b/librecomp/src/ultra_translation.cpp
+index e0d367e..296f1fc 100644
+--- a/librecomp/src/ultra_translation.cpp
++++ b/librecomp/src/ultra_translation.cpp
+@@ -1,8 +1,14 @@
++#include <atomic>
++#include <cstdio>
+ #include <memory>
+ #include <ultramodern/ultra64.h>
+ #include <ultramodern/ultramodern.hpp>
+ #include "recomp.h"
+ 
++// Debug tracing (enabled by the launcher with NBA_TRACE_RECV=n).
++std::atomic<int> recomp_trace_recv_budget{0};
++std::atomic<uint32_t> recomp_yield_count{0};
++
+ extern "C" void osInitialize_recomp(uint8_t * rdram, recomp_context * ctx) {
+     osInitialize();
+ }
+@@ -28,9 +34,22 @@ extern "C" void osDestroyThread_recomp(uint8_t * rdram, recomp_context * ctx) {
+     osDestroyThread(rdram, (int32_t)ctx->r4);
+ }
+ 
++extern "C" void yield_self_1ms(uint8_t* rdram);
++void swap_to_thread(uint8_t* rdram, OSThread* to);
++
+ extern "C" void osYieldThread_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    assert(false);
+-    // osYieldThread(rdram);
++    recomp_yield_count++;
++    // Deliver pending external events (VI, SP, timers) and run any higher-priority thread they wake.
++    yield_self_1ms(rdram);
++    // Then give other ready threads of the same priority a turn, as libultra's osYieldThread does.
++    if (!ultramodern::thread_queue_empty(rdram, ultramodern::running_queue)) {
++        OSThread* next = TO_PTR(OSThread, ultramodern::thread_queue_peek(rdram, ultramodern::running_queue));
++        OSThread* self = TO_PTR(OSThread, ultramodern::this_thread());
++        if (next->priority >= self->priority) {
++            ultramodern::thread_queue_pop(rdram, ultramodern::running_queue);
++            swap_to_thread(rdram, next);
++        }
++    }
+ }
+ 
+ extern "C" void osSetThreadPri_recomp(uint8_t* rdram, recomp_context* ctx) {
+@@ -49,11 +68,25 @@ extern "C" void osCreateMesgQueue_recomp(uint8_t* rdram, recomp_context* ctx) {
+     osCreateMesgQueue(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, (s32)ctx->r6);
+ }
+ 
++
+ extern "C" void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    bool trace = false;
++    if (recomp_trace_recv_budget.load(std::memory_order_relaxed) > 0 && (s32)ctx->r6 == OS_MESG_BLOCK) {
++        OSMesgQueue* mq = TO_PTR(OSMesgQueue, (int32_t)ctx->r4);
++        if (mq->validCount == 0 && recomp_trace_recv_budget.fetch_sub(1) > 0) {
++            trace = true;
++            printf("[recv] thread %d waits on mq 0x%08X (from 0x%08X)\n",
++                TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)ctx->r4, (uint32_t)ctx->r31);
++        }
++    }
+     ctx->r2 = osRecvMesg(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, (s32)ctx->r6);
++    if (trace) {
++        printf("[recv] thread %d woke on mq 0x%08X\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)ctx->r4);
++    }
+ }
+ 
+ extern "C" void osSendMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    if (recomp_trace_recv_budget.load() > 0) printf("[send] thread %d -> mq 0x%08X msg 0x%08X\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)ctx->r4, (uint32_t)ctx->r5);
+     ctx->r2 = osSendMesg(rdram, (int32_t)ctx->r4, (OSMesg)ctx->r5, (s32)ctx->r6);
+ }
+ 
+@@ -62,10 +95,12 @@ extern "C" void osJamMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
+ }
+ 
+ extern "C" void osSetEventMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    if (recomp_trace_recv_budget.load() > 0) printf("[event] osSetEventMesg event %d -> mq 0x%08X msg 0x%08X\n", (int)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6);
+     osSetEventMesg(rdram, (OSEvent)ctx->r4, (int32_t)ctx->r5, (OSMesg)ctx->r6);
+ }
+ 
+ extern "C" void osViSetEvent_recomp(uint8_t * rdram, recomp_context * ctx) {
++    if (recomp_trace_recv_budget.load() > 0) printf("[event] osViSetEvent -> mq 0x%08X msg 0x%08X every %u\n", (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6);
+     osViSetEvent(rdram, (int32_t)ctx->r4, (OSMesg)ctx->r5, (u32)ctx->r6);
+ }
+ 
+diff --git a/ultramodern/include/ultramodern/input.hpp b/ultramodern/include/ultramodern/input.hpp
+index 1dab1b8..0e8b32f 100644
+--- a/ultramodern/include/ultramodern/input.hpp
++++ b/ultramodern/include/ultramodern/input.hpp
+@@ -15,7 +15,7 @@ namespace ultramodern {
+         enum class Pak {
+             None,
+             RumblePak,
+-            // ControllerPak,
++            ControllerPak,
+             // TransferPak
+         };
+ 
+@@ -57,6 +57,8 @@ namespace ultramodern {
+         };
+ 
+         void set_callbacks(const callbacks_t& callbacks);
++        // Which device and pak are connected to a controller port (false if no callback).
++        bool get_connected_device_info_hook(int controller, connected_device_info_t& out);
+     }
+ }
+ 
+diff --git a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
+index d60c4ec..9e16c69 100644
+--- a/ultramodern/include/ultramodern/renderer_context.hpp
++++ b/ultramodern/include/ultramodern/renderer_context.hpp
+@@ -54,6 +54,12 @@ namespace ultramodern {
+             auto operator<=>(const WindowHandle&) const = default;
+         };
+ // TODO add a native window handle option here (Display/Window for x11 and ANativeWindow for Android) as a compile-time option.
++#elif defined(__EMSCRIPTEN__)
++        // Browser build: the renderer draws to a canvas owned by JavaScript.
++        struct WindowHandle {
++            void* canvas = nullptr;
++            auto operator<=>(const WindowHandle&) const = default;
++        };
+ #elif defined(__linux__) || defined(__ANDROID__)
+         using WindowHandle = SDL_Window*;
+ #elif defined(__APPLE__)
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index 46aea61..595553b 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -145,6 +145,39 @@ struct gfx_callbacks_t {
+ 
+ bool is_game_started();
+ void quit();
++
++// Deterministic mode for lockstep online play. Every peer runs the same game; for all of
++// them to stay identical, nothing may depend on wall-clock time or native thread timing:
++// - time (osGetCount/osGetTime, timers) is virtual: it advances with the work the game does
++//   (preemption checks) and jumps to the next VI when every game thread is idle;
++// - VI/AI/timer events are generated on game threads at deterministic points;
++// - RSP/RDP tasks run synchronously when submitted;
++// - the audio FIFO drains by virtual time.
++// The launcher paces VIs to real time and applies synchronized inputs in apply_inputs.
++namespace lockstep {
++    struct callbacks_t {
++        void (*apply_inputs)(uint32_t frame);       // blocks until this frame's inputs are known
++        void (*gfx_task)(const OSTask* task);       // process a display list now
++        void (*present)();                          // VI: show the latest frame
++        void (*frame_done)(uint32_t frame, uint8_t* rdram);
++    };
++    void enable(const callbacks_t& callbacks);
++    bool enabled();
++    uint64_t ticks();
++    uint64_t get_count();       // ticks() plus a tiny step per call so busy loops see time pass
++    void preempt(RDRAM_ARG1);   // called on every preemption check (deterministic work counter)
++    void idle(RDRAM_ARG1);      // called by the idle thread when no game thread can run
++    void set_timer(PTR(OSTimer) t, uint64_t timestamp, uint64_t interval, PTR(OSMesgQueue) mq, OSMesg msg);
++    void stop_timer(PTR(OSTimer) t);
++    void ai_queue(uint32_t bytes);
++    uint32_t ai_remaining();
++    void ai_drain_vi();
++    const callbacks_t& callbacks();
++    // Game memory fingerprint for desync detection (skips the native pointers in OSThread).
++    uint64_t hash_rdram(RDRAM_ARG1);
++    void note_thread(PTR(OSThread) t);
++}
++void lockstep_vi_events(RDRAM_ARG1);
+ void join_event_threads();
+ void join_thread_cleaner_thread();
+ void join_saving_thread();
+diff --git a/ultramodern/src/audio.cpp b/ultramodern/src/audio.cpp
+index 3198be0..b460a43 100644
+--- a/ultramodern/src/audio.cpp
++++ b/ultramodern/src/audio.cpp
+@@ -28,6 +28,7 @@ void ultramodern::queue_audio_buffer(RDRAM_ARG PTR(int16_t) audio_data_, uint32_
+ 
+     // Calculate the number of samples from the number of bytes.
+     uint32_t sample_count = byte_count / sizeof(int16_t);
++    if (ultramodern::lockstep::enabled()) ultramodern::lockstep::ai_queue(byte_count);
+ 
+     // Queue the swapped audio data.
+     if (sample_count > 0 && audio_callbacks.queue_samples) {
+@@ -43,10 +44,21 @@ float buffer_offset_frames = 0.5f;
+ // If there's ever any audio popping, check here first. Some games are very sensitive to
+ // the remaining sample count and reporting a number that's too high here can lead to issues.
+ // Reporting a number that's too low can lead to audio lag in some games.
++static uint32_t lockstep_ai_bytes = 0;
++void ultramodern::lockstep::ai_queue(uint32_t bytes) { lockstep_ai_bytes += bytes; }
++uint32_t ultramodern::lockstep::ai_remaining() { return lockstep_ai_bytes; }
++void ultramodern::lockstep::ai_drain_vi() {
++    uint32_t drain = (sample_rate / 60) * 2 * sizeof(int16_t);
++    lockstep_ai_bytes = lockstep_ai_bytes > drain ? lockstep_ai_bytes - drain : 0;
++}
++
+ uint32_t ultramodern::get_remaining_audio_bytes() {
+     // Get the number of remaining buffered audio bytes.
+     uint32_t buffered_byte_count;
+-    if (audio_callbacks.get_frames_remaining != nullptr) {
++    if (ultramodern::lockstep::enabled()) {
++        buffered_byte_count = lockstep_ai_bytes;
++    }
++    else if (audio_callbacks.get_frames_remaining != nullptr) {
+         buffered_byte_count = audio_callbacks.get_frames_remaining() * 2 * sizeof(int16_t);
+     }
+     else {
+diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+index 17d7a47..4b96134 100644
+--- a/ultramodern/src/events.cpp
++++ b/ultramodern/src/events.cpp
+@@ -194,6 +194,7 @@ void vi_thread_func() {
+     int remaining_retraces = 1;
+ 
+     while (!exited) {
++        if (ultramodern::lockstep::enabled()) { ultramodern::sleep_milliseconds(50); continue; }
+         // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
+         auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
+         //if (next > std::chrono::high_resolution_clock::now()) {
+@@ -260,6 +261,26 @@ void vi_thread_func() {
+     }
+ }
+ 
++// Lockstep: the VI interrupt, generated on a game thread (see lockstep.cpp).
++void ultramodern::lockstep_vi_events(RDRAM_ARG1) {
++    static int remaining_retraces = 1;
++    // Show the frame, then latch the next VI state (same order as vi_thread_func).
++    events_context.vi.update_screen_regs = events_context.vi.regs;
++    if (ultramodern::lockstep::callbacks().present) ultramodern::lockstep::callbacks().present();
++    events_context.vi.update_vi();
++    remaining_retraces--;
++    ViState* cur_state = events_context.vi.get_cur_state();
++    if (remaining_retraces <= 0) {
++        if (cur_state->mq != NULLPTR)
++            ultramodern::enqueue_external_message_src(cur_state->mq, cur_state->msg, false, ultramodern::EventMessageSource::Vi);
++        remaining_retraces = cur_state->retrace_count;
++    }
++    if (events_context.ai.mq != NULLPTR)
++        ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
++}
++
++void sp_complete();
++void dp_complete();
+ void sp_complete() {
+     uint8_t* rdram = events_context.rdram;
+     std::lock_guard lock{ events_context.message_mutex };
+@@ -565,6 +586,21 @@ extern "C" PTR(void) osViGetCurrentFramebuffer() {
+ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     OSTask* task = TO_PTR(OSTask, task_);
+ 
++    if (ultramodern::lockstep::enabled()) {
++        // Run the task right now on the game thread so completion order is deterministic.
++        if (task->t.type == M_GFXTASK) {
++            sp_complete();
++            if (ultramodern::lockstep::callbacks().gfx_task) ultramodern::lockstep::callbacks().gfx_task(task);
++            dp_complete();
++        } else {
++            if (!ultramodern::rsp::run_task(PASS_RDRAM task)) {
++                fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
++            }
++            sp_complete();
++        }
++        return;
++    }
++
+     // Send gfx tasks to the graphics action queue
+     if (task->t.type == M_GFXTASK) {
+         events_context.action_queue.enqueue(SpTaskAction{ *task });
+diff --git a/ultramodern/src/input.cpp b/ultramodern/src/input.cpp
+index 23228c7..81a007b 100644
+--- a/ultramodern/src/input.cpp
++++ b/ultramodern/src/input.cpp
+@@ -18,6 +18,12 @@
+ 
+ static ultramodern::input::callbacks_t input_callbacks {};
+ 
++bool ultramodern::input::get_connected_device_info_hook(int controller, connected_device_info_t& out) {
++    if (input_callbacks.get_connected_device_info == nullptr) return false;
++    out = input_callbacks.get_connected_device_info(controller);
++    return true;
++}
++
+ void ultramodern::input::set_callbacks(const callbacks_t& callbacks) {
+     input_callbacks = callbacks;
+ }
+diff --git a/ultramodern/src/lockstep.cpp b/ultramodern/src/lockstep.cpp
+new file mode 100644
+index 0000000..f61cce9
+--- /dev/null
++++ b/ultramodern/src/lockstep.cpp
+@@ -0,0 +1,119 @@
++// Deterministic execution for lockstep online play (see ultramodern.hpp, namespace lockstep).
++#include <vector>
++#include <algorithm>
++#include "ultramodern/ultra64.h"
++#include "ultramodern/ultramodern.hpp"
++#define XXH_INLINE_ALL
++#include "xxhash.h"
++
++void dequeue_external_messages(RDRAM_ARG1);
++
++namespace {
++    // The N64 CPU counter runs at 46.875 MHz: 781250 ticks per 60 Hz VI.
++    constexpr uint64_t ticks_per_vi = 781250;
++    // How much virtual time one preemption check (2048 recompiled function calls) is worth.
++    // A thread that keeps running without blocking reaches the next VI after this many checks,
++    // which is what lets busy-waits and very long frames make progress, as interrupts would.
++    constexpr uint32_t units_per_vi = 384;
++    constexpr uint64_t ticks_per_unit = ticks_per_vi / units_per_vi;
++
++    bool g_enabled = false;
++    ultramodern::lockstep::callbacks_t g_callbacks{};
++    uint64_t vi_count = 0;
++    uint32_t units = 0;
++    uint64_t extra = 0;
++
++    struct VTimer { PTR(OSTimer) t; uint64_t timestamp; uint64_t interval; PTR(OSMesgQueue) mq; OSMesg msg; };
++    std::vector<VTimer> timers;
++
++    bool fire_timers() {
++        bool fired = false;
++        uint64_t now = ultramodern::lockstep::ticks();
++        for (size_t i = 0; i < timers.size();) {
++            VTimer& vt = timers[i];
++            if (vt.timestamp <= now) {
++                ultramodern::enqueue_external_message_src(vt.mq, vt.msg, false, ultramodern::EventMessageSource::Timer);
++                fired = true;
++                if (vt.interval != 0) { vt.timestamp = now + vt.interval; i++; }
++                else timers.erase(timers.begin() + i);
++            } else i++;
++        }
++        return fired;
++    }
++
++    void vi_tick(RDRAM_ARG1) {
++        vi_count++;
++        units = 0;
++        ultramodern::lockstep::ai_drain_vi();
++        if (g_callbacks.apply_inputs) g_callbacks.apply_inputs((uint32_t)vi_count);
++        ultramodern::lockstep_vi_events(PASS_RDRAM1);
++        fire_timers();
++        if (g_callbacks.frame_done) g_callbacks.frame_done((uint32_t)vi_count, rdram);
++    }
++}
++
++void ultramodern::lockstep::enable(const callbacks_t& cb) { g_callbacks = cb; g_enabled = true; }
++bool ultramodern::lockstep::enabled() { return g_enabled; }
++const ultramodern::lockstep::callbacks_t& ultramodern::lockstep::callbacks() { return g_callbacks; }
++
++uint64_t ultramodern::lockstep::ticks() {
++    return vi_count * ticks_per_vi + units * ticks_per_unit + extra;
++}
++
++uint64_t ultramodern::lockstep::get_count() {
++    extra += 8;
++    return ticks();
++}
++
++void ultramodern::lockstep::set_timer(PTR(OSTimer) t, uint64_t timestamp, uint64_t interval, PTR(OSMesgQueue) mq, OSMesg msg) {
++    stop_timer(t);
++    timers.push_back({ t, timestamp, interval, mq, msg });
++}
++
++void ultramodern::lockstep::stop_timer(PTR(OSTimer) t) {
++    timers.erase(std::remove_if(timers.begin(), timers.end(), [t](const VTimer& v) { return v.t == t; }), timers.end());
++}
++
++void ultramodern::lockstep::preempt(RDRAM_ARG1) {
++    units++;
++    fire_timers();
++    if (units >= units_per_vi) vi_tick(PASS_RDRAM1);
++    dequeue_external_messages(PASS_RDRAM1);
++}
++
++// Every game thread is blocked: let virtual time run forward to the next event,
++// either a timer that expires before the next VI or the VI itself.
++void ultramodern::lockstep::idle(RDRAM_ARG1) {
++    dequeue_external_messages(PASS_RDRAM1);
++    if (!thread_queue_empty(PASS_RDRAM running_queue)) return;
++    uint64_t next_vi = (vi_count + 1) * ticks_per_vi;
++    uint64_t next_timer = UINT64_MAX;
++    for (const VTimer& vt : timers) next_timer = std::min(next_timer, vt.timestamp);
++    uint64_t now = ticks();
++    if (next_timer < next_vi && next_timer > now) {
++        // Jump forward to the timer.
++        uint64_t delta = next_timer - now;
++        uint64_t du = delta / ticks_per_unit;
++        units += (uint32_t)std::min<uint64_t>(du, units_per_vi - 1 - std::min<uint32_t>(units, units_per_vi - 1));
++        if (ticks() < next_timer) extra += next_timer - ticks();
++        fire_timers();
++    } else if (next_timer <= now) {
++        fire_timers();
++    } else {
++        vi_tick(PASS_RDRAM1);
++    }
++    dequeue_external_messages(PASS_RDRAM1);
++}
++
++static std::vector<PTR(OSThread)> known_threads;
++void ultramodern::lockstep::note_thread(PTR(OSThread) t) {
++    if (std::find(known_threads.begin(), known_threads.end(), t) == known_threads.end()) known_threads.push_back(t);
++}
++
++uint64_t ultramodern::lockstep::hash_rdram(RDRAM_ARG1) {
++    std::vector<UltraThreadContext*> saved;
++    for (PTR(OSThread) t : known_threads) { OSThread* p = TO_PTR(OSThread, t); saved.push_back(p->context); p->context = nullptr; }
++    uint64_t h = XXH3_64bits(rdram, 8 * 1024 * 1024);
++    for (size_t i = 0; i < known_threads.size(); i++) TO_PTR(OSThread, known_threads[i])->context = saved[i];
++    return h;
++}
+diff --git a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
+index 9944a02..c4cda73 100644
+--- a/ultramodern/src/mesgqueue.cpp
++++ b/ultramodern/src/mesgqueue.cpp
+@@ -59,6 +59,7 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+ }
+ 
+ void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
++    if (ultramodern::lockstep::enabled()) { dequeue_external_messages(PASS_RDRAM1); return; }
+     QueuedMessage to_send;
+     if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
+         if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
+diff --git a/ultramodern/src/scheduling.cpp b/ultramodern/src/scheduling.cpp
+index a22f747..c47a250 100644
+--- a/ultramodern/src/scheduling.cpp
++++ b/ultramodern/src/scheduling.cpp
+@@ -31,6 +31,11 @@ void ultramodern::check_running_queue(RDRAM_ARG1) {
+ 
+ extern "C" void pause_self(RDRAM_ARG1) {
+     while (true) {
++        if (ultramodern::lockstep::enabled()) {
++            ultramodern::lockstep::idle(PASS_RDRAM1);
++            ultramodern::check_running_queue(PASS_RDRAM1);
++            continue;
++        }
+         // Wait until an external message arrives, then allow the next thread to run.
+         ultramodern::wait_for_external_message(PASS_RDRAM1);
+         ultramodern::check_running_queue(PASS_RDRAM1);
+diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
+index 6e3ed18..fe95887 100644
+--- a/ultramodern/src/threads.cpp
++++ b/ultramodern/src/threads.cpp
+@@ -251,6 +251,7 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
+ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_func_t) entrypoint, PTR(void) arg, PTR(void) sp, OSPri pri) {
+     debug_printf("[os] Create Thread %d\n", id);
+     OSThread *t = TO_PTR(OSThread, t_);
++    ultramodern::lockstep::note_thread(t_);
+     
+     t->next = NULLPTR;
+     t->queue = NULLPTR;
+diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
+index ee26c45..403ebe4 100644
+--- a/ultramodern/src/timer.cpp
++++ b/ultramodern/src/timer.cpp
+@@ -63,6 +63,7 @@ std::chrono::high_resolution_clock::time_point ticks_to_timepoint(uint64_t ticks
+ }
+ 
+ uint64_t time_now() {
++    if (ultramodern::lockstep::enabled()) return ultramodern::lockstep::ticks();
+     return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
+ }
+ 
+@@ -158,6 +159,7 @@ std::chrono::high_resolution_clock::duration ultramodern::time_since_start() {
+ }
+ 
+ extern "C" u32 osGetCount() {
++    if (ultramodern::lockstep::enabled()) return (uint32_t)ultramodern::lockstep::get_count();
+     uint64_t total_count = time_now();
+ 
+     // Allow for overflows, which is how osGetCount behaves
+@@ -169,6 +171,7 @@ extern "C" void osSetCount(u32 count) {
+ }
+ 
+ extern "C" OSTime osGetTime() {
++    if (ultramodern::lockstep::enabled()) return ultramodern::lockstep::get_count() - ostime_offset;
+     uint64_t total_count = time_now() - ostime_offset;
+ 
+     return total_count;
+@@ -192,12 +195,17 @@ extern "C" int osSetTimer(RDRAM_ARG PTR(OSTimer) t_, OSTime countdown, OSTime in
+     t->mq = mq;
+     t->msg = msg;
+ 
++    if (ultramodern::lockstep::enabled()) {
++        ultramodern::lockstep::set_timer(t_, t->timestamp, interval, mq, msg);
++        return 0;
++    }
+     timer_context.action_queue.enqueue(AddTimerAction{ t_ });
+ 
+     return 0;
+ }
+ 
+ extern "C" int osStopTimer(RDRAM_ARG PTR(OSTimer) t_) {
++    if (ultramodern::lockstep::enabled()) { ultramodern::lockstep::stop_timer(t_); return 0; }
+     timer_context.action_queue.enqueue(RemoveTimerAction{ t_ });
+ 
+     // TODO don't blindly return 0 here; requires some response from the timer thread to know what the returned value was

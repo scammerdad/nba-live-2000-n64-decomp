@@ -1,0 +1,55 @@
+# N64Recomp config for NBA Live 2000 (USA)
+# Input ROM is the "decompressed" ROM: the original 16 MB ROM with the four
+# RefPack-compressed overlays appended, unpacked, from 0x1000000 onward.
+
+[input]
+# Puts TRACE_ENTRY() at every function entry; used for preemption emulation (include/trace.h).
+trace_mode = true
+entrypoint = 0x80000400
+symbols_file_path = "nba.syms.toml"
+rom_file_path = "nbalive2000.decompressed.z64"
+output_func_path = "RecompiledFuncs"
+functions_per_output_file = 200
+unpaired_lo16_warnings = false
+recomp_include = "#include \"recomp.h\"\n#include \"nba_hooks.h\""
+
+[patches]
+stubs = [
+    # PFS helpers only reachable from osPfsInitPak/osPfsChecker, which the runtime replaces
+    "func_800CEAF8", "func_800CD640", "func_800CD798",
+]
+ignored = [
+    # leftover pieces of the exception handler (__osException), runtime replaces it
+    "func_80001FB4", "func_80001FC8", "func_80001FD8", "func_8000208C",
+]
+
+# mflo $zero is a no-op on hardware but N64Recomp emits "0 = lo;"
+[[patches.instruction]]
+func = "func_800B1670"
+vram = 0x800B1674
+value = 0x00000000
+
+# Tell the runtime which compressed overlay was just unpacked (see runtime_glue/).
+[[patches.hook]]
+func = "func_800140B0"
+before_vram = 0x80014304
+text = "    nba_on_ovln_loaded(rdram, ctx);"
+
+# Idle loops: on hardware interrupts preempt them; in the recomp they would spin
+# forever and starve the runtime's message delivery. Hand control to the runtime.
+# Text drawing (creates the cached text image for a string): lets online names replace "PLAYER n".
+[[patches.hook]]
+func = "func_80019020"
+before_vram = 0x80019020
+text = "    nba_text_hook(rdram, ctx);"
+
+[[patches.hook]]
+func = "func_800008FC"
+before_vram = 0x80000954
+text = "    pause_self(rdram);"
+
+[[patches.hook]]
+func = "func_800009BC"
+before_vram = 0x800009CC
+text = "    pause_self(rdram);"
+

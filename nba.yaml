@@ -1,0 +1,67 @@
+name: NBA Live 2000 recomp
+sha1: 7d52384d8b8528944cfd926b502aa45dfab19152
+options:
+  basename: nba
+  target_path: nbalive2000.decompressed.z64
+  base_path: .
+  platform: n64
+  compiler: GCC
+  find_file_boundaries: False
+  symbol_addrs_path: []
+  asm_path: asm
+  create_undefined_funcs_auto: False
+  create_undefined_syms_auto: False
+segments:
+  - [0x0, header]
+  - [0x40, bin]
+  - name: boot
+    type: code
+    start: 0x1000
+    vram: 0x80000400
+    exclusive_ram_id: boot
+    subsegments:
+      - [0x1000, asm]
+      - [0xB800, bin]
+  - [0xD6C0, bin]
+  - name: main
+    type: code
+    start: 0xD6D0
+    vram: 0x80011C70
+    exclusive_ram_id: main
+    subsegments:
+      - [0xD6D0, asm]
+      - [0xCCF70, bin]
+  - [0x139AF0, bin]
+  - name: ovlA1
+    type: code
+    start: 0x1000000
+    vram: 0x8013E090
+    exclusive_ram_id: slotA
+    subsegments:
+      - [0x1000000, asm]
+      - [0x10334C0, bin]
+  - name: ovlA2
+    type: code
+    start: 0x104E200
+    vram: 0x8013E090
+    exclusive_ram_id: slotA
+    subsegments:
+      - [0x104E200, asm]
+      - [0x1089670, bin]
+  - name: ovlB1
+    type: code
+    start: 0x108FB20
+    vram: 0x8018C290
+    exclusive_ram_id: slotB
+    subsegments:
+      - [0x108FB20, asm]
+      - [0x10A8520, bin]
+  - name: ovlB2
+    type: code
+    start: 0x10AEE80
+    vram: 0x8018C290
+    exclusive_ram_id: slotB
+    subsegments:
+      - [0x10AEE80, asm]
+      - [0x10C0C50, bin]
+  - [0x10C3F30]
