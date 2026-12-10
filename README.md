@@ -55,12 +55,6 @@ in the browser:
   the very edges.
 
 - **Keyboard map:** the settings screen draws a keyboard with each key colored by what it does, updated live.
-- **Extra ad boards:** the images listed in `boards/boards.json` (included: `504-games.png`,
-  `stevie-g-123.png`) are added to the rotating ad boards along the sideline and scorer's
-  table. None of the game's own ads are removed: the boards cycle through the game's 6 ads
-  and then the extra ones. Any image works; it is fitted into the board's 80 x 24 space.
-  The game is untouched: the renderer builds each board picture from the game's ad strip
-  plus the extra images, following the game's own scroll position.
 
 Extra gamepads on the same computer are controllers 2-4.
 
@@ -248,8 +242,6 @@ web/build.sh web                     # Emscripten; N64ModernRuntime with patches
   N64 manual scan available was unclear about which C button does which.
 - Online play needs every player to have the same ROM (the page only accepts the USA ROM).
 
-Code from the ROM is never redistributed: the generated C (`RecompiledFuncs/`)
-and the decompressed ROM are built locally from your own dump.
 
 ## Function boundary fixes
 
