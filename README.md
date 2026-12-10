@@ -1,7 +1,7 @@
 # NBA Live 2000 (N64): Recompiled, work in progress
 
 Static recompilation of NBA Live 2000 (USA, N64) with N64Recomp.
-No game data is included. You need your own ROM:
+Rom:
 `NBA Live 2000 (USA) (En,Fr,De,Es).z64`, sha1 `4ba671a132125bcaa6552542b7fc2c7f6dc56a0e`.
 
 ## Status
